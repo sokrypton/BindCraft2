@@ -57,6 +57,23 @@ def _find_lib():
     return _candidates()[0]        # the vendored path, for the error message
 
 
+def source_hash(src_dir: str) -> str:
+    """The kernel sources' identity: sha256 over every .cu/.cuh/.h in native/, by name and content, first 16 hex.
+
+    A PREBUILT library (install.sh fetches one from the GitHub release named for this hash) records the hash it was
+    built from in <lib>.srchash, which is how it is checked against the tree: a download's file times say when it was
+    downloaded, not what it was built from.  native/source_hash.py prints the same value for install.sh and CI."""
+    import hashlib
+    h = hashlib.sha256()
+    for f in sorted(os.listdir(src_dir)):
+        if f.endswith(('.cu', '.cuh', '.h')):
+            h.update(f.encode() + b'\0')
+            with open(os.path.join(src_dir, f), 'rb') as fh:
+                h.update(fh.read())
+            h.update(b'\0')
+    return h.hexdigest()[:16]
+
+
 def _refuse_if_stale(lib: str) -> None:
     """A STALE .so IS WORSE THAN A MISSING ONE.
 
@@ -70,6 +87,15 @@ def _refuse_if_stale(lib: str) -> None:
     without them cannot be checked and is left alone.
     """
     src_dir = os.path.dirname(os.path.abspath(lib))
+    marker = lib + '.srchash'
+    if os.path.exists(marker):          # a prebuilt library: its recorded sources against the tree's
+        want, have = open(marker).read().strip(), source_hash(src_dir)
+        if want == have:
+            return
+        raise RuntimeError(
+            f'{lib} was built from kernel sources {want} and the tree holds {have}: it would run code that is not the '
+            f'code in the tree.  Re-run install.sh (it fetches the matching build, or compiles one with nvcc), or '
+            f'build it: bash native/build.sh.  BC2_NATIVE_LIB_STALE_OK=1 runs it anyway.')
     try:
         built = os.path.getmtime(lib)
         newer = [f for f in os.listdir(src_dir)
@@ -698,6 +724,24 @@ _EMB_RUNNERS = {}
 _POST_RUNNERS = {}
 
 
+def _preload_cublas(ctypes) -> None:
+    """cuBLAS and cuBLASLt from the environment's nvidia pip packages, globally, Lt first (cuBLAS needs it)."""
+    import glob, importlib.util
+    roots = []
+    spec = importlib.util.find_spec('nvidia')
+    if spec is not None and spec.submodule_search_locations:
+        roots = list(spec.submodule_search_locations)
+    found = False
+    for name in ('libcublasLt.so.*', 'libcublas.so.*'):
+        for root in roots:
+            for path in sorted(glob.glob(os.path.join(root, '*', 'lib', name))):
+                ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+                found = True
+    if not found:
+        raise OSError('the native kernels need cuBLAS and neither the system nor this environment\'s nvidia packages '
+                      'have it - install the jax CUDA extra (install.sh does)')
+
+
 def available() -> bool:
     return why_unavailable() == ''
 
@@ -736,7 +780,16 @@ def _register():
         print(f'native: stride remat FORCED to NB_STRIDE={_k} at every length '
               f'-- {_save_slots(48, 0)} of 48 save slots', file=sys.stderr)
     global _LIBH
-    lib = _LIBH = ctypes.CDLL(_LIB)
+    try:
+        lib = _LIBH = ctypes.CDLL(_LIB)
+    except OSError as e:
+        # A PREBUILT LIBRARY ON A MACHINE WITH NO CUDA TOOLKIT: it needs libcublas(Lt).so.<major>, which the system
+        # does not have and JAX's own pip package does (nvidia-cublas: nvidia/cu13/lib, or nvidia/cublas/lib for
+        # CUDA 12).  Loaded RTLD_GLOBAL, the library's NEEDED entries resolve to them.
+        if 'cublas' not in str(e):
+            raise
+        _preload_cublas(ctypes)
+        lib = _LIBH = ctypes.CDLL(_LIB)
     # THE EXPORTED SYMBOL IS THE C++ HANDLER'S NAME, not a snake_case
     # convention: XLA_FFI_DEFINE_HANDLER_SYMBOL(NativeEvoformerFwd, ...)
     # exports exactly `NativeEvoformerFwd`.  Checked with nm, not guessed.

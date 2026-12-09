@@ -146,8 +146,24 @@ fi
 # by construction: build.sh exits 0 when there is no nvcc, no jax headers or a
 # card older than compute 8.0, and BindCraft then runs the trunk on JAX.  So
 # this never fails an install -- it only ever makes one faster.
-if [[ $accelerator == cuda* ]]; then
-  bash "$(dirname "$0")/native/build.sh" || \
+# PREBUILT FIRST: CI builds the kernels for every CUDA major and architecture (.github/workflows/native.yml) into a
+# GitHub release named for the kernel sources' hash, so an install needs no CUDA toolkit and takes seconds. The
+# library records that hash beside it (<lib>.srchash) and bindcraft/af/native.py refuses it if the tree's differs.
+fetch_native() {
+  local hash lib=native/libnative_evoformer.so arch
+  hash=$("$python" native/source_hash.py) || return 1
+  arch=$(uname -m)
+  local url="https://github.com/sokrypton/BindCraft2/releases/download/native-$hash/libnative_evoformer-$accelerator-$arch.so"
+  curl -fsSL --retry 3 -o "$lib.part" "$url" && curl -fsSL --retry 3 -o "$lib.sha256" "$url.sha256" || { rm -f "$lib.part" "$lib.sha256"; return 1; }
+  [[ $(sha256sum "$lib.part" | cut -d' ' -f1) == $(cut -d' ' -f1 "$lib.sha256") ]] || { echo "native: checksum mismatch on $url" >&2; rm -f "$lib.part" "$lib.sha256"; return 1; }
+  mv "$lib.part" "$lib" && echo "$hash" > "$lib.srchash" && rm -f "$lib.sha256"
+  echo "native: the prebuilt kernels for $accelerator on $arch (sources $hash)"
+}
+if [[ $accelerator == cuda* ]] && ! fetch_native; then
+  # (no prebuilt build for these sources: compile one, which needs nvcc)
+  # (the environment just built, which is not the active one on a fresh install: build.sh asks its python for jax's
+  # FFI headers, and the PATH's python has no jax, so every new install skipped the kernels)
+  PYTHON="$python" bash "$(dirname "$0")/native/build.sh" || \
     echo "bindcraft: the kernel build did not finish; designs will run on JAX" >&2
 fi
 
