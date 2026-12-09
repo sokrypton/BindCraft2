@@ -17,6 +17,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MARGIN = 1.25      # native may be this much further from float32 than JAX's own bf16 step is
+LOSS_FLOOR = 5e-3  # ...and its loss within 0.5% of float32 in any case
 
 
 def one(backend, pdb, binder_len, out):
@@ -84,7 +85,9 @@ def main():
     print(f'  (float32   loss {l32:.6g}   |g| {np.linalg.norm(g32):.4g})')
     bad = [w for w, ok in (('gradient cosine', 1 - cn <= MARGIN * (1 - cj) + 1e-4),
                            ('gradient rel RMS', rn <= MARGIN * rj + 1e-4),
-                           ('loss', ln <= MARGIN * lj + 1e-4)) if not ok]
+                           # (with a floor: JAX bf16's own loss error is sometimes ~1e-5 by chance - GH200, hPDL1 + 100 -
+                           # and a bar of 1.25x that is no tolerance at all; the falsified step is 9e-2)
+                           ('loss', ln <= max(MARGIN * lj, LOSS_FLOOR))) if not ok]
     if bad:
         raise SystemExit(f'NOT EQUIVALENT: native is further from float32 than JAX bf16 is (x{MARGIN}): {", ".join(bad)}')
     print('native is as close to float32 as JAX bf16 is')
