@@ -2,6 +2,7 @@
 #
 #   python native/equivalence_gate.py                       # hPDL1 + a 100-mer binder
 #   python native/equivalence_gate.py hIL2R_beta_gamma.pdb 150
+#   BC2_EQUIV_FALSIFY=1 python native/equivalence_gate.py    # must FAIL: the native arm with dropout on
 #
 # Every other gate here exercises one backend: the contract (boundary_gate), dropout (dropout_gate), speed
 # (length_ladder). None held the native step's answer to the JAX step it replaces, so a kernel change that moved
@@ -9,13 +10,13 @@
 # losses, the same key, dropout off - each in its own process (the native hooks are module-level state), and
 # compares the loss and the gradient on the sequence.
 #
-# The native trunk is bf16 and JAX's is float32, so the bar is agreement to bf16, not equality: the gradient's
-# cosine and relative RMS, and the loss's relative difference.
+# Both bindcraft2 trunks run bf16, so neither is the reference: a third arm runs JAX with bf16 off, and the native
+# step must be no further from that float32 answer than JAX's own bf16 step is (times MARGIN).
 import os, sys, json, subprocess, tempfile
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-COSINE_MIN, REL_RMS_MAX, LOSS_REL_MAX = 0.99, 0.15, 0.02
+MARGIN = 1.25      # native may be this much further from float32 than JAX's own bf16 step is
 
 
 def one(backend, pdb, binder_len, out):
@@ -39,7 +40,9 @@ def one(backend, pdb, binder_len, out):
     struct = os.path.join(os.path.dirname(HERE), 'settings', 'target', 'structures')
     params = os.environ.get('BINDCRAFT_AF2_PARAMS', '/home/ubuntu/params')
     af = AF2(presets='model_1_multimer_v3', data_dir=params, key=jax.random.PRNGKey(0),
-             num_recycle=0, length_bucket_size=1, dropout=False, backend='jax' if backend == 'jax32' else backend)
+             num_recycle=0, length_bucket_size=1, backend='jax' if backend == 'jax32' else backend,
+             # (--falsify: the native arm computes a different step - dropout on - which the gate must refuse)
+             dropout=backend == 'native' and os.environ.get('BC2_EQUIV_FALSIFY') == '1')
     tgt = merge_receptor_chains(list(Protein.from_structure(os.path.join(struct, pdb)).values()))
     binder = Protein.empty(binder_len, jax.random.PRNGKey(1))
     states = {'complex': {BINDER_CHAIN_PREFIX: binder, target_chain_name('target', 'complex'): tgt},
@@ -66,20 +69,25 @@ def main():
         raise SystemExit('the native arm did not install the native kernels - nothing was compared '
                          '(build them: bash native/build.sh)')
     gn, gj, g32 = (np.load(os.path.join(tmp, b + '.npy')) for b in ('native', 'jax', 'jax32'))
-    c32 = float(gj @ g32 / (np.linalg.norm(gj) * np.linalg.norm(g32)))
-    r32 = float(np.linalg.norm(gj - g32) / np.linalg.norm(g32))
-    cos = float(gn @ gj / (np.linalg.norm(gn) * np.linalg.norm(gj)))
-    rel = float(np.linalg.norm(gn - gj) / np.linalg.norm(gj))
-    ln, lj = meta['native']['loss'], meta['jax']['loss']
-    lrel = abs(ln - lj) / max(abs(lj), 1e-12)
-    print(f'equivalence  {pdb} + binder {binder_len}')
-    print(f'  loss      native {ln:.6g}   jax {lj:.6g}   rel {lrel:.2e}   (bar {LOSS_REL_MAX})')
-    print(f'  gradient  cosine {cos:.5f} (bar {COSINE_MIN})   rel RMS {rel:.3e} (bar {REL_RMS_MAX})   |g| {np.linalg.norm(gn):.4g} / {np.linalg.norm(gj):.4g}')
-    print(f'  control   JAX bf16 vs JAX float32: cosine {c32:.5f}   rel RMS {r32:.3e}   loss {meta["jax32"]["loss"]:.6g}   (how far bf16 alone moves it)')
-    bad = [w for w, ok in (('cosine', cos >= COSINE_MIN), ('rel RMS', rel <= REL_RMS_MAX), ('loss', lrel <= LOSS_REL_MAX)) if not ok]
+    l32 = meta['jax32']['loss']
+    # THE REFERENCE IS FLOAT32, NOT JAX's bf16: two bf16 computations each carry their own rounding, and this
+    # gradient moves under bf16 by about a third (JAX against itself: cosine ~0.965 at hPDL1 + 100). So the native
+    # step is held to float32 no worse than bindcraft2's own JAX bf16 step is, with a margin.
+    def err(g, l):
+        return (float(g @ g32 / (np.linalg.norm(g) * np.linalg.norm(g32))),
+                float(np.linalg.norm(g - g32) / np.linalg.norm(g32)), abs(l - l32) / max(abs(l32), 1e-12))
+    cn, rn, ln = err(gn, meta['native']['loss'])
+    cj, rj, lj = err(gj, meta['jax']['loss'])
+    print(f'equivalence  {pdb} + binder {binder_len}   (each against JAX in float32)')
+    print(f'  native     gradient cosine {cn:.5f}  rel RMS {rn:.3e}   loss rel {ln:.2e}   |g| {np.linalg.norm(gn):.4g}')
+    print(f'  JAX bf16   gradient cosine {cj:.5f}  rel RMS {rj:.3e}   loss rel {lj:.2e}   |g| {np.linalg.norm(gj):.4g}')
+    print(f'  (float32   loss {l32:.6g}   |g| {np.linalg.norm(g32):.4g})')
+    bad = [w for w, ok in (('gradient cosine', 1 - cn <= MARGIN * (1 - cj) + 1e-4),
+                           ('gradient rel RMS', rn <= MARGIN * rj + 1e-4),
+                           ('loss', ln <= MARGIN * lj + 1e-4)) if not ok]
     if bad:
-        raise SystemExit(f'NOT EQUIVALENT: {", ".join(bad)}')
-    print('native computes the JAX step')
+        raise SystemExit(f'NOT EQUIVALENT: native is further from float32 than JAX bf16 is (x{MARGIN}): {", ".join(bad)}')
+    print('native is as close to float32 as JAX bf16 is')
 
 
 if __name__ == '__main__':
