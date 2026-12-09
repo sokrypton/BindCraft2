@@ -1,0 +1,75 @@
+# The native kernels, prebuilt: native/libnative_evoformer.so for each CUDA major (matching the jax extra install.sh
+# chose: its cuBLAS) and each architecture, in manylinux_2_28 so one build serves every distribution from glibc 2.28.
+# They go to the GitHub release named for the kernel sources' hash (native-<hash>, native/source_hash.py), which is
+# where install.sh fetches them from - so a release exists only for sources CI built, and an install never runs a
+# library built from other sources (bindcraft/af/native.py checks the recorded hash against the tree).
+name: Native kernels
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["native/**", ".github/workflows/native.yml"]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        cuda: ["12.9", "13.0"]
+        include:
+          - { arch: x86_64, runner: ubuntu-latest, repo: x86_64 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, repo: sbsa }
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: CUDA ${{ matrix.cuda }} and jax's FFI headers
+        run: |
+          v=${{ matrix.cuda }}; v=${v/./-}
+          dnf -q config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/${{ matrix.repo }}/cuda-rhel8.repo
+          dnf -q install -y cuda-nvcc-$v cuda-cudart-devel-$v libcublas-devel-$v
+          /opt/python/cp312-cp312/bin/python -m pip install -q "jax>=0.11,<0.12" "jaxlib>=0.11,<0.12"
+      - name: Build
+        shell: bash
+        run: |
+          export PATH=/usr/local/cuda-${{ matrix.cuda }}/bin:$PATH
+          PYTHON=/opt/python/cp312-cp312/bin/python bash native/build.sh
+          test -f native/libnative_evoformer.so
+          major=${{ matrix.cuda }}; major=cuda${major%%.*}
+          name=libnative_evoformer-$major-${{ matrix.arch }}.so
+          mkdir -p out && cp native/libnative_evoformer.so out/$name && strip out/$name
+          (cd out && sha256sum $name > $name.sha256)
+          readelf -d out/$name | grep NEEDED
+          glibc=$(objdump -T out/$name | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+          [ "$(printf '%s\n2.28\n' "$glibc" | sort -V | tail -1)" = 2.28 ] || { echo "needs glibc $glibc" >&2; exit 1; }
+          echo "HASH=$(/opt/python/cp312-cp312/bin/python native/source_hash.py)" >> $GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.cuda }}-${{ matrix.arch }}
+          path: out/*
+
+  release:
+    # (a branch builds and keeps the libraries as artifacts; only main, or a run by hand, publishes them)
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: out
+          merge-multiple: true
+      - name: The release for these sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          hash=$(python3 native/source_hash.py)
+          ls -la out
+          gh release view "native-$hash" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "native-$hash" -R "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+                 --title "native kernels $hash" --notes "Prebuilt native/libnative_evoformer.so for the kernel sources $hash (install.sh fetches these)."
+          gh release upload "native-$hash" out/* -R "$GITHUB_REPOSITORY" --clobber

@@ -39,14 +39,14 @@ fi
 # and cp.async code, so Turing (T4, 2080) and Volta (V100) are out.  native.py
 # checks the capability before installing and falls back to the JAX trunk, so
 # such a machine runs correctly, just at JAX speed.
-echo "native: building $OUT (this takes a couple of minutes)"
-nvcc -O3 -std=c++17 \
-  -gencode arch=compute_80,code=sm_80 \
-  -gencode arch=compute_86,code=sm_86 \
-  -gencode arch=compute_89,code=sm_89 \
-  -gencode arch=compute_90,code=sm_90 \
-  -gencode arch=compute_90,code=compute_90 \
+# (NATIVE_ARCHS overrides the list - CI sets nothing different today, it is for a one-card build by hand)
+archs="${NATIVE_ARCHS:-80 86 89 90}"
+gencode=""; for a in $archs; do gencode+=" -gencode arch=compute_$a,code=sm_$a"; done
+gencode+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
+echo "native: building $OUT for sm_${archs// /, sm_} (this takes a couple of minutes)"
+nvcc -O3 -std=c++17 $gencode \
   --compiler-options -fPIC -shared -I. -I"$INC" \
   ffi.cu -lcublas -lcublasLt -o "$OUT"
+rm -f "$OUT.srchash"          # (a build from these sources: its file time is the evidence, not a prebuilt's marker)
 
 echo "native: built $(pwd)/$OUT"
