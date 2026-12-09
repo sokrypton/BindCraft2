@@ -26,10 +26,20 @@ def one(backend, pdb, binder_len, out):
     from bindcraft.protein import Protein, BINDER_CHAIN_PREFIX, target_chain_name
     from bindcraft.protein_preparation import merge_receptor_chains
     from bindcraft.loss import build_losses
+    if backend == 'jax32':
+        # THE CONTROL: the same JAX step with bf16 off. bindcraft2's JAX trunk runs bf16 too (af2.py sets
+        # global_config.bfloat16), so how far bf16 moves this gradient is measured, not assumed: native-vs-JAX is
+        # read against JAX-vs-JAX32.
+        import bindcraft.af2 as af2mod
+        base = af2mod.af_model.RunModel
+        def run32(config, *a, **k):
+            config.model.global_config.bfloat16 = False
+            return base(config, *a, **k)
+        af2mod.af_model.RunModel = run32
     struct = os.path.join(os.path.dirname(HERE), 'settings', 'target', 'structures')
     params = os.environ.get('BINDCRAFT_AF2_PARAMS', '/home/ubuntu/params')
     af = AF2(presets='model_1_multimer_v3', data_dir=params, key=jax.random.PRNGKey(0),
-             num_recycle=0, length_bucket_size=1, dropout=False, backend=backend)
+             num_recycle=0, length_bucket_size=1, dropout=False, backend='jax' if backend == 'jax32' else backend)
     tgt = merge_receptor_chains(list(Protein.from_structure(os.path.join(struct, pdb)).values()))
     binder = Protein.empty(binder_len, jax.random.PRNGKey(1))
     states = {'complex': {BINDER_CHAIN_PREFIX: binder, target_chain_name('target', 'complex'): tgt},
@@ -46,16 +56,18 @@ def one(backend, pdb, binder_len, out):
 def main():
     pdb, binder_len = (sys.argv[1], int(sys.argv[2])) if len(sys.argv) > 2 else ('hPDL1.pdb', 100)
     tmp = tempfile.mkdtemp(prefix='bc2-equiv-')
-    for backend in ('native', 'jax'):
+    for backend in ('native', 'jax', 'jax32'):
         rc = subprocess.run([sys.executable, os.path.abspath(__file__), '--one', backend, pdb, str(binder_len),
                              os.path.join(tmp, backend)]).returncode
         if rc:
             raise SystemExit(f'the {backend} step failed (exit {rc})')
-    meta = {b: json.load(open(os.path.join(tmp, b + '.json'))) for b in ('native', 'jax')}
+    meta = {b: json.load(open(os.path.join(tmp, b + '.json'))) for b in ('native', 'jax', 'jax32')}
     if not meta['native']['native']:
         raise SystemExit('the native arm did not install the native kernels - nothing was compared '
                          '(build them: bash native/build.sh)')
-    gn, gj = (np.load(os.path.join(tmp, b + '.npy')) for b in ('native', 'jax'))
+    gn, gj, g32 = (np.load(os.path.join(tmp, b + '.npy')) for b in ('native', 'jax', 'jax32'))
+    c32 = float(gj @ g32 / (np.linalg.norm(gj) * np.linalg.norm(g32)))
+    r32 = float(np.linalg.norm(gj - g32) / np.linalg.norm(g32))
     cos = float(gn @ gj / (np.linalg.norm(gn) * np.linalg.norm(gj)))
     rel = float(np.linalg.norm(gn - gj) / np.linalg.norm(gj))
     ln, lj = meta['native']['loss'], meta['jax']['loss']
@@ -63,6 +75,7 @@ def main():
     print(f'equivalence  {pdb} + binder {binder_len}')
     print(f'  loss      native {ln:.6g}   jax {lj:.6g}   rel {lrel:.2e}   (bar {LOSS_REL_MAX})')
     print(f'  gradient  cosine {cos:.5f} (bar {COSINE_MIN})   rel RMS {rel:.3e} (bar {REL_RMS_MAX})   |g| {np.linalg.norm(gn):.4g} / {np.linalg.norm(gj):.4g}')
+    print(f'  control   JAX bf16 vs JAX float32: cosine {c32:.5f}   rel RMS {r32:.3e}   loss {meta["jax32"]["loss"]:.6g}   (how far bf16 alone moves it)')
     bad = [w for w, ok in (('cosine', cos >= COSINE_MIN), ('rel RMS', rel <= REL_RMS_MAX), ('loss', lrel <= LOSS_REL_MAX)) if not ok]
     if bad:
         raise SystemExit(f'NOT EQUIVALENT: {", ".join(bad)}')
