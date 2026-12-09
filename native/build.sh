@@ -20,7 +20,8 @@ if ! command -v nvcc > /dev/null; then
 fi
 
 # jax.ffi's headers describe the custom-call ABI the library registers against.
-INC=$(python -c 'import jax.ffi; print(jax.ffi.include_dir())' 2>/dev/null || true)
+# (PYTHON: the BindCraft environment's interpreter, which install.sh passes; else the PATH's, as by hand)
+INC=$("${PYTHON:-python}" -c 'import jax.ffi; print(jax.ffi.include_dir())' 2>/dev/null || true)
 if [ -z "$INC" ]; then
   echo "native: cannot find jax.ffi headers -- is the BindCraft environment active?"
   echo "native: skipping; BindCraft will run the Evoformer on JAX."

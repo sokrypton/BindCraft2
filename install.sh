@@ -147,7 +147,9 @@ fi
 # card older than compute 8.0, and BindCraft then runs the trunk on JAX.  So
 # this never fails an install -- it only ever makes one faster.
 if [[ $accelerator == cuda* ]]; then
-  bash "$(dirname "$0")/native/build.sh" || \
+  # (the environment just built, which is not the active one on a fresh install: build.sh asks its python for jax's
+  # FFI headers, and the PATH's python has no jax, so every new install skipped the kernels)
+  PYTHON="$python" bash "$(dirname "$0")/native/build.sh" || \
     echo "bindcraft: the kernel build did not finish; designs will run on JAX" >&2
 fi
 
